@@ -1,15 +1,31 @@
 import { Elysia } from "elysia";
+import { Client } from "pg";
 
 interface ExamStatus {
   count: number;
   updated_at: string;
   status: "active" | "blocked";
+  userid: number;
+  username: string;
   name: string;
   class: string;
-  username: string;
 }
 
-const examStore = new Map<string, ExamStatus>();
+const examStore = new Map<number, ExamStatus>();
+
+const pg = new Client({ host: "127.0.0.1", port: 5432, database: "sipas", user: "postgres", password: "123" });
+pg.connect().catch(console.error);
+
+async function resolveSessionToUser(sessionId: string) {
+  try {
+    const res = await pg.query(
+      "SELECT u.id, u.username, u.firstname, u.lastname FROM mdl_sessions s JOIN mdl_user u ON s.userid = u.id WHERE s.sid = $1 AND s.userid > 0 LIMIT 1",
+      [sessionId]
+    );
+    if (res.rows.length > 0) return res.rows[0];
+    return null;
+  } catch { return null; }
+}
 
 const app = new Elysia();
 
@@ -23,26 +39,38 @@ app.post("/exam/leave-event", async ({ cookie, body }) => {
     });
   }
 
-  const { name = "", class: className = "", username = "" } = (body || {}) as { name?: string; class?: string; username?: string };
+  const { name = "", class: className = "", username = "", userid: rawUserid = 0, check_only = false } = (body || {}) as any;
 
-  if (!username) {
-    return new Response("Bad Request: Username is required", {
-      status: 400
-    });
+  const user = await resolveSessionToUser(token);
+  const userid = Number(user?.id || rawUserid) || 0;
+  const resolvedUsername = user?.username || username || token;
+  const resolvedName = (user?.firstname && user?.lastname) ? `${user.firstname} ${user.lastname}` : name;
+
+  if (check_only) {
+    if (userid > 0 && examStore.has(userid)) {
+      const examData = examStore.get(userid)!;
+      if (examData.status === "blocked") {
+        return { count: examData.count, remaining: 0, blocked: true };
+      }
+    }
+    return { count: 0, remaining: 3, blocked: false };
   }
 
-  const key = username;
+  if (userid <= 0) {
+    return { count: 0, remaining: 3, blocked: false };
+  }
 
-  const examData = examStore.get(key) || { count: 0, updated_at: "", status: "active", name: "", class: "", username: "" };
+  const examData = examStore.get(userid) || { count: 0, updated_at: "", status: "active", userid: 0, username: "", name: "", class: "" };
   const count = examData.count + 1;
 
-  examStore.set(key, {
+  examStore.set(userid, {
     count,
     updated_at: Date.now().toString(),
     status: count >= 3 ? "blocked" : "active",
-    name: name || examData.name,
-    class: className || examData.class,
-    username: username
+    userid,
+    username: resolvedUsername,
+    name: resolvedName,
+    class: className || examData.class || ""
   });
 
   return {
@@ -51,6 +79,46 @@ app.post("/exam/leave-event", async ({ cookie, body }) => {
     blocked: count >= 3
   };
 
+});
+
+// Check blocked — accept username OR userid
+app.get("/api/check-blocked", async ({ query }) => {
+  const username = query.username;
+  const rawUserid = query.userid;
+
+  if (rawUserid) {
+    const userid = Number(rawUserid);
+    if (userid > 0 && examStore.has(userid)) {
+      const val = examStore.get(userid)!;
+      if (val.status === "blocked") return { blocked: true, count: val.count };
+    }
+    return { blocked: false };
+  }
+
+  if (username) {
+    const check = username.toLowerCase();
+    for (const [key, val] of examStore.entries()) {
+      if (val.status !== "blocked") continue;
+      const stored = (val.username || "").toLowerCase();
+      const storedName = (val.name || "").toLowerCase();
+      if (stored === check || storedName === check ||
+          stored.includes(check) || check.includes(stored)) {
+        return { blocked: true, count: val.count };
+      }
+    }
+    try {
+      const res = await pg.query("SELECT id FROM mdl_user WHERE username ILIKE $1 LIMIT 1", [username]);
+      if (res.rows.length > 0) {
+        const userid = res.rows[0].id;
+        if (examStore.has(userid)) {
+          const val = examStore.get(userid)!;
+          if (val.status === "blocked") return { blocked: true, count: val.count };
+        }
+      }
+    } catch {}
+  }
+
+  return { blocked: false };
 });
 
 const adminHtml = `<!DOCTYPE html>
@@ -430,35 +498,12 @@ const adminHtml = `<!DOCTYPE html>
       }, 3000);
     }
 
-    async function deleteRecord(key, rowElement) {
-      if (!confirm('Apakah Anda yakin ingin mereset log sesi ini?')) {
-        return;
-      }
-      
+    async function deleteRecord(userid) {
+      if (!confirm('Reset log ini?')) return;
       try {
-        const response = await fetch('/admin/api/records?key=' + encodeURIComponent(key), {
-          method: 'DELETE'
-        });
-        
-        if (response.ok) {
-          showToast('Log sesi berhasil direset!');
-          if (rowElement) {
-            rowElement.style.transform = 'translateX(-20px)';
-            rowElement.style.opacity = '0';
-            rowElement.style.transition = 'all 0.3s ease';
-            setTimeout(() => {
-              refreshData();
-            }, 300);
-          } else {
-            refreshData();
-          }
-        } else {
-          showToast('Gagal mereset log sesi.', 'error');
-        }
-      } catch (err) {
-        console.error(err);
-        showToast('Terjadi kesalahan koneksi.', 'error');
-      }
+        const response = await fetch('/admin/api/records?userid=' + userid, { method: 'DELETE' });
+        if (response.ok) { refreshData(); } else { alert('Gagal reset.'); }
+      } catch (err) { console.error(err); alert('Error.'); }
     }
 
     async function refreshData() {
@@ -554,7 +599,7 @@ const adminHtml = `<!DOCTYPE html>
             '</div>';
 
           card.querySelector('.btn-delete').addEventListener('click', function() {
-            deleteRecord(record.key, card);
+            deleteRecord(record.userid);
           });
 
           grid.appendChild(card);
@@ -580,9 +625,10 @@ app.get("/admin", () => {
 
 app.get("/admin/api/records", () => {
   const records = [];
-  for (const [key, val] of examStore.entries()) {
+  for (const [userid, val] of examStore.entries()) {
     records.push({
-      key,
+      key: userid,
+      userid,
       count: val.count,
       updated_at: val.updated_at,
       status: val.status,
@@ -596,9 +642,9 @@ app.get("/admin/api/records", () => {
 });
 
 app.delete("/admin/api/records", ({ query }) => {
-  const key = query.key;
-  if (key && examStore.has(key)) {
-    examStore.delete(key);
+  const userid = Number(query.userid) || 0;
+  if (userid > 0 && examStore.has(userid)) {
+    examStore.delete(userid);
     return { success: true };
   }
   return new Response("Not Found", { status: 404 });
