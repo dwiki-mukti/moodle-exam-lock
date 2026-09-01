@@ -13,8 +13,20 @@ interface ExamStatus {
 
 const examStore = new Map<number, ExamStatus>();
 
-const pg = new Client({ host: "127.0.0.1", port: 5432, database: "sipas", user: "postgres", password: "123" });
+const PORT = Number(process.env.PORT || 3000);
+const MAX_VIOLATION_COUNT = Number(process.env.MAX_VIOLATION_COUNT || 3);
+
+const pg = process.env.DATABASE_URL
+  ? new Client({ connectionString: process.env.DATABASE_URL })
+  : new Client({
+    host: process.env.DB_HOST || "127.0.0.1",
+    port: Number(process.env.DB_PORT || 5432),
+    database: process.env.DB_NAME || "db_name",
+    user: process.env.DB_USER || "postgres",
+    password: process.env.DB_PASSWORD || "",
+  });
 pg.connect().catch(console.error);
+
 
 async function resolveSessionToUser(sessionId: string) {
   try {
@@ -31,7 +43,7 @@ const app = new Elysia();
 
 app.post("/exam/leave-event", async ({ cookie, body }) => {
 
-  const token = cookie.MoodleSession?.value;
+  const token = cookie.MoodleSession?.value as string;
 
   if (!token) {
     return new Response("Unauthorized", {
@@ -53,11 +65,11 @@ app.post("/exam/leave-event", async ({ cookie, body }) => {
         return { count: examData.count, remaining: 0, blocked: true };
       }
     }
-    return { count: 0, remaining: 3, blocked: false };
+    return { count: 0, remaining: MAX_VIOLATION_COUNT, blocked: false };
   }
 
   if (userid <= 0) {
-    return { count: 0, remaining: 3, blocked: false };
+    return { count: 0, remaining: MAX_VIOLATION_COUNT, blocked: false };
   }
 
   const examData = examStore.get(userid) || { count: 0, updated_at: "", status: "active", userid: 0, username: "", name: "", class: "" };
@@ -66,7 +78,7 @@ app.post("/exam/leave-event", async ({ cookie, body }) => {
   examStore.set(userid, {
     count,
     updated_at: Date.now().toString(),
-    status: count >= 3 ? "blocked" : "active",
+    status: count >= MAX_VIOLATION_COUNT ? "blocked" : "active",
     userid,
     username: resolvedUsername,
     name: resolvedName,
@@ -75,8 +87,8 @@ app.post("/exam/leave-event", async ({ cookie, body }) => {
 
   return {
     count,
-    remaining: Math.max(0, 3 - count),
-    blocked: count >= 3
+    remaining: Math.max(0, MAX_VIOLATION_COUNT - count),
+    blocked: count >= MAX_VIOLATION_COUNT
   };
 
 });
@@ -102,7 +114,7 @@ app.get("/api/check-blocked", async ({ query }) => {
       const stored = (val.username || "").toLowerCase();
       const storedName = (val.name || "").toLowerCase();
       if (stored === check || storedName === check ||
-          stored.includes(check) || check.includes(stored)) {
+        stored.includes(check) || check.includes(stored)) {
         return { blocked: true, count: val.count };
       }
     }
@@ -115,7 +127,7 @@ app.get("/api/check-blocked", async ({ query }) => {
           if (val.status === "blocked") return { blocked: true, count: val.count };
         }
       }
-    } catch {}
+    } catch { }
   }
 
   return { blocked: false };
@@ -652,4 +664,6 @@ app.delete("/admin/api/records", ({ query }) => {
 
 // TODO: endpoint login. Check then forward to moodle
 
-app.listen(3001);
+app.listen(PORT, () => {
+  console.log(`Server is running at http://localhost:${PORT}`);
+});
