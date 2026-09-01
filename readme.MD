@@ -96,7 +96,6 @@ Sesuaikan isinya dengan konfigurasi database Moodle dan server Anda:
 # Application / Container Configuration
 APP_NAME=stmj_moodle_lock
 APP_PORT=3000
-PORT=3000
 
 # Konfigurasi Database MariaDB / MySQL via Knex
 # DB_CLIENT: 'mysql2' (default MariaDB/MySQL) atau 'pg' (PostgreSQL)

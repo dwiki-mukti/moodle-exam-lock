@@ -13,7 +13,7 @@ interface ExamStatus {
 
 const examStore = new Map<number, ExamStatus>();
 
-const PORT = Number(process.env.APP_PORT || process.env.PORT || 3000);
+const PORT = Number(process.env.APP_PORT || 3000);
 const MAX_VIOLATION_COUNT = Number(process.env.MAX_VIOLATION_COUNT || 3);
 const DB_CLIENT = process.env.DB_CLIENT || "pg";
 
