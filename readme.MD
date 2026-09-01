@@ -137,9 +137,9 @@ Gunakan file konfigurasi [moodle.conf](file:///Users/kurikulum/Documents/code/mo
 
 Poin penting konfigurasi Nginx:
 
-1. **Injeksi Event Detector pada Modul Ujian (`/mod/.*\.php`)**:
+1. **Injeksi Event Detector pada Modul Ujian (`/mod/quiz/attempt.php` & `/mod/quiz/summary.php`)**:
    ```nginx
-   location ~ ^/mod/.*\.php$ {
+   location ~ ^/mod/quiz/(attempt|summary)\.php$ {
        include snippets/fastcgi-php.conf;
        fastcgi_pass unix:/run/php/php8.3-fpm.sock;
        fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
