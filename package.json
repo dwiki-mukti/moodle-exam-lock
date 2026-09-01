@@ -1,6 +1,11 @@
 {
+  "scripts": {
+    "start": "bun index.tsx"
+  },
   "dependencies": {
     "elysia": "^1.4.29",
+    "knex": "^3.3.0",
+    "mysql2": "^3.24.2",
     "pg": "^8.22.0"
   },
   "devDependencies": {

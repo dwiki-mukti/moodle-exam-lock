@@ -1,6 +1,6 @@
 # 🔒 Moodle Exam Lock
 
-Sistem monitoring dan proteksi kecurangan ujian Moodle secara *real-time* berbasis **Nginx Sub-Filter Injection**, **Elysia.js (Bun)**, dan **PostgreSQL**.
+Sistem monitoring dan proteksi kecurangan ujian Moodle secara *real-time* berbasis **Nginx Sub-Filter Injection**, **Elysia.js (Bun)**, dan **Knex Query Builder** (mendukung **MariaDB**, **MySQL**, dan **PostgreSQL**).
 
 Sistem ini bekerja tanpa perlu memodifikasi *source code* inti Moodle. Nginx secara otomatis menginjeksi skrip proteksi ke halaman kuis dan login Moodle, mendeteksi saat siswa berpindah/meninggalkan tab ujian, serta memblokir akses login bagi siswa yang melanggar batas toleransi.
 
@@ -23,13 +23,14 @@ Sistem ini bekerja tanpa perlu memodifikasi *source code* inti Moodle. Nginx sec
               (PHP-FPM)       ▼                               ▼    (Proxy Pass)
                       ┌───────────────┐               ┌───────────────┐
                       │  Moodle LMS   │               │ Elysia Server │
-                      │   (PHP 8.3)   │               │   (Port 3001) │
+                      │   (PHP 8.3)   │               │   (Port 3000) │
                       └───────┬───────┘               └───────┬───────┘
                               │                               │
                               │ Validasi Sesi & User Data     │
                               └───────────────► ◄─────────────┘
                                               │
                                        ┌──────▼──────┐
+                                       │ MariaDB /   │
                                        │ PostgreSQL  │
                                        │  (Database) │
                                        └─────────────┘
@@ -39,7 +40,7 @@ Sistem ini bekerja tanpa perlu memodifikasi *source code* inti Moodle. Nginx sec
 1. **Deteksi Perpindahan Tab (`visibilitychange`)**:
    Saat siswa membuka modul kuis (`/mod/*`), Nginx menginjeksi JavaScript yang memantau perpindahan tab/jendela. Jika siswa berpindah tab, event dikirim ke endpoint `/exam/leave-event`.
 2. **Validasi Sesi**:
-   Backend Elysia membaca *cookie* `MoodleSession` dan mencocokkannya langsung ke tabel PostgreSQL (`mdl_sessions` & `mdl_user`) untuk mendapatkan identitas siswa secara akurat.
+   Backend Elysia membaca *cookie* `MoodleSession` dan mencocokkannya langsung ke tabel database (`mdl_sessions` & `mdl_user`) menggunakan Knex query builder untuk mendapatkan identitas siswa secara akurat.
 3. **Auto Logout & Blokir**:
    Jika pelanggaran mencapai batas (`MAX_VIOLATION_COUNT`, default: 3 kali), siswa otomatis di-logout dari ujian dan statusnya ditandai sebagai `blocked`.
 4. **Pencegahan Login Ulang**:
@@ -52,19 +53,21 @@ Sistem ini bekerja tanpa perlu memodifikasi *source code* inti Moodle. Nginx sec
 ## ✨ Fitur Utama
 
 - ⚡ **Zero Core Modification**: Tidak perlu mengubah file PHP Moodle, instalasi murni di level Nginx dan API proxy.
+- 🗄️ **Multi-Database Support (Knex)**: Mendukung MariaDB & MySQL (`mysql2`) serta PostgreSQL (`pg`).
 - ⏱️ **Real-time Monitoring**: Dashboard admin otomatis memperbarui data sesi ujian setiap 3 detik.
 - 🎯 **Akurasi Tinggi**: Menggunakan *cookie session* langsung ke database Moodle untuk mencegah manipulasi ID siswa dari sisi klien.
 - 🔍 **Filter Fleksibel**: Filter daftar siswa berdasarkan Kelas dan Status (Aktif / Terblokir) pada dashboard.
 - 🔄 **One-Click Reset**: Tombol reset log interaktif untuk membuka blokir siswa secara instan.
 - ⚙️ **Konfigurasi Mudah**: Seluruh parameter database, port, dan batas pelanggaran dapat diatur melalui file `.env`.
+- 🐳 **Docker Ready**: Dilengkapi `Dockerfile` dan `docker-compose.yml` untuk deployment instan.
 
 ---
 
 ## 📋 Prasyarat
 
-- [Bun](https://bun.sh/) (v1.0.0 atau lebih baru)
+- [Bun](https://bun.sh/) (v1.0.0 atau lebih baru) atau Docker / Docker Compose
 - **Nginx** (dengan modul `http_sub_module`, aktif secara default pada instalasi standar Nginx)
-- **PostgreSQL** (Database server yang digunakan oleh Moodle)
+- **MariaDB / MySQL / PostgreSQL** (Database server yang digunakan oleh Moodle)
 - **Moodle LMS** (PHP 8.x / PHP-FPM)
 
 ---
@@ -90,18 +93,22 @@ cp .env.example .env
 Sesuaikan isinya dengan konfigurasi database Moodle dan server Anda:
 
 ```env
-# Port aplikasi Elysia
-PORT=3001
+# Application / Container Configuration
+APP_NAME=stmj_moodle_lock
+APP_PORT=3000
+PORT=3000
 
-# Konfigurasi Database PostgreSQL Moodle
+# Konfigurasi Database MariaDB / MySQL via Knex
+# DB_CLIENT: 'mysql2' (default MariaDB/MySQL) atau 'pg' (PostgreSQL)
+DB_CLIENT=mysql2
 DB_HOST=127.0.0.1
-DB_PORT=5432
-DB_NAME=sipas
-DB_USER=postgres
+DB_PORT=3306
+DB_NAME=moodle
+DB_USER=root
 DB_PASSWORD=your_password_here
 
 # (Opsional) Connection string lengkap:
-# DATABASE_URL=postgres://postgres:password@127.0.0.1:5432/sipas
+# DATABASE_URL=mysql://root:password@127.0.0.1:3306/moodle
 
 # Batas toleransi keluar tab sebelum akun diblokir
 MAX_VIOLATION_COUNT=3
@@ -109,20 +116,19 @@ MAX_VIOLATION_COUNT=3
 
 ### 3. Menjalankan Server Backend
 
-**Mode Pengembangan (Development):**
+**Opsi A: Menggunakan Bun Langsung**
 ```bash
-bun --watch index.tsx
+# Mode Pengembangan:
+bun dev
+
+# Mode Produksi:
+bun start
 ```
 
-**Mode Produksi (Production):**
+**Opsi B: Menggunakan Docker Compose**
 ```bash
-bun run index.tsx
+docker compose up -d --build
 ```
-
-> 💡 *Tips:* Untuk menjalankan sebagai background service di server, Anda bisa menggunakan `systemd` atau process manager seperti PM2:
-> ```bash
-> pm2 start index.tsx --name "moodle-exam-lock" --interpreter bun
-> ```
 
 ---
 
@@ -164,7 +170,7 @@ Poin penting konfigurasi Nginx:
 3. **Proxy Endpoint ke Backend Elysia**:
    ```nginx
    location ~ ^/(exam/leave-event|admin|api/check-blocked) {
-       proxy_pass http://127.0.0.1:3001;
+       proxy_pass http://127.0.0.1:3000;
        proxy_set_header Host $host;
        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
        proxy_set_header Cookie $http_cookie;

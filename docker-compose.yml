@@ -1,0 +1,12 @@
+version: '3'
+
+services:
+  stmj_moodle_lock:
+    container_name: ${APP_NAME-stmj_moodle_lock}
+    build: .
+    image: ${APP_NAME-stmj_moodle_lock}
+    ports:
+      - 127.0.0.1:${APP_PORT-3000}:${APP_PORT-3000}
+    env_file:
+        - .env
+    restart: unless-stopped

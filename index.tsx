@@ -1,5 +1,5 @@
 import { Elysia } from "elysia";
-import { Client } from "pg";
+import knex from "knex";
 
 interface ExamStatus {
   count: number;
@@ -13,29 +13,33 @@ interface ExamStatus {
 
 const examStore = new Map<number, ExamStatus>();
 
-const PORT = Number(process.env.PORT || 3000);
+const PORT = Number(process.env.APP_PORT || process.env.PORT || 3000);
 const MAX_VIOLATION_COUNT = Number(process.env.MAX_VIOLATION_COUNT || 3);
+const DB_CLIENT = process.env.DB_CLIENT || "pg";
 
-const pg = process.env.DATABASE_URL
-  ? new Client({ connectionString: process.env.DATABASE_URL })
-  : new Client({
+const db = knex({
+  client: DB_CLIENT,
+  connection: process.env.DATABASE_URL ?? {
     host: process.env.DB_HOST || "127.0.0.1",
-    port: Number(process.env.DB_PORT || 5432),
+    port: Number(process.env.DB_PORT || 3306),
     database: process.env.DB_NAME || "db_name",
-    user: process.env.DB_USER || "postgres",
+    user: process.env.DB_USER || "root",
     password: process.env.DB_PASSWORD || "",
-  });
-pg.connect().catch(console.error);
+  },
+  pool: { min: 2, max: 10 }
+});
 
 
 async function resolveSessionToUser(sessionId: string) {
   try {
-    const res = await pg.query(
-      "SELECT u.id, u.username, u.firstname, u.lastname FROM mdl_sessions s JOIN mdl_user u ON s.userid = u.id WHERE s.sid = $1 AND s.userid > 0 LIMIT 1",
-      [sessionId]
-    );
-    if (res.rows.length > 0) return res.rows[0];
-    return null;
+    const user = await db("mdl_sessions as s")
+      .join("mdl_user as u", "s.userid", "u.id")
+      .where("s.sid", sessionId)
+      .andWhere("s.userid", ">", 0)
+      .select("u.id", "u.username", "u.firstname", "u.lastname")
+      .first();
+
+    return user || null;
   } catch { return null; }
 }
 
@@ -119,9 +123,13 @@ app.get("/api/check-blocked", async ({ query }) => {
       }
     }
     try {
-      const res = await pg.query("SELECT id FROM mdl_user WHERE username ILIKE $1 LIMIT 1", [username]);
-      if (res.rows.length > 0) {
-        const userid = res.rows[0].id;
+      const user = await db("mdl_user")
+        .whereRaw("LOWER(username) = ?", [username.toLowerCase()])
+        .select("id")
+        .first();
+
+      if (user) {
+        const userid = user.id;
         if (examStore.has(userid)) {
           const val = examStore.get(userid)!;
           if (val.status === "blocked") return { blocked: true, count: val.count };
