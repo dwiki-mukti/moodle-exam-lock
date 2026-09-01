@@ -38,15 +38,15 @@ Sistem ini bekerja tanpa perlu memodifikasi *source code* inti Moodle. Nginx sec
 
 ### Cara Kerja:
 1. **Deteksi Perpindahan Tab (`visibilitychange`)**:
-   Saat siswa membuka modul kuis (`/mod/*`), Nginx menginjeksi JavaScript yang memantau perpindahan tab/jendela. Jika siswa berpindah tab, event dikirim ke endpoint `/exam/leave-event`.
+   Saat siswa membuka modul kuis (`/mod/*`), Nginx menginjeksi JavaScript yang memantau perpindahan tab/jendela. Jika siswa berpindah tab, event dikirim ke endpoint `/locker/exam/leave-event`.
 2. **Validasi Sesi**:
    Backend Elysia membaca *cookie* `MoodleSession` dan mencocokkannya langsung ke tabel database (`mdl_sessions` & `mdl_user`) menggunakan Knex query builder untuk mendapatkan identitas siswa secara akurat.
 3. **Auto Logout & Blokir**:
    Jika pelanggaran mencapai batas (`MAX_VIOLATION_COUNT`, default: 3 kali), siswa otomatis di-logout dari ujian dan statusnya ditandai sebagai `blocked`.
 4. **Pencegahan Login Ulang**:
-   Pada halaman `/login/index.php`, skrip yang terinjeksi akan memvalidasi username ke `/api/check-blocked`. Siswa yang berstatus `blocked` tidak dapat login kembali sebelum di-reset oleh admin.
+   Pada halaman `/login/index.php`, skrip yang terinjeksi akan memvalidasi username ke `/locker/api/check-blocked`. Siswa yang berstatus `blocked` tidak dapat login kembali sebelum di-reset oleh admin.
 5. **Dashboard Admin**:
-   Pengawas/Admin dapat memantau log pelanggaran secara langsung melalui `/admin` dan melakukan reset log per siswa.
+   Pengawas/Admin dapat memantau log pelanggaran secara langsung melalui `/locker/admin` dan melakukan reset log per siswa.
 
 ---
 
@@ -168,7 +168,7 @@ Poin penting konfigurasi Nginx:
 
 3. **Proxy Endpoint ke Backend Elysia**:
    ```nginx
-   location ~ ^/(exam/leave-event|admin|api/check-blocked) {
+   location /locker/ {
        proxy_pass http://127.0.0.1:3000;
        proxy_set_header Host $host;
        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -188,11 +188,11 @@ sudo nginx -s reload
 
 | Method | Endpoint | Keterangan |
 |---|---|---|
-| `POST` | `/exam/leave-event` | Mencatat perpindahan tab siswa. Membaca sesi dari cookie `MoodleSession`. |
-| `GET` | `/api/check-blocked` | Mengecek status blokir user berdasarkan query parameter `username` atau `userid`. |
-| `GET` | `/admin` | Tampilan web dashboard monitoring ujian untuk pengawas/admin. |
-| `GET` | `/admin/api/records` | Mengambil daftar semua log pelanggaran siswa aktif dalam format JSON. |
-| `DELETE` | `/admin/api/records?userid={id}` | Mereset catatan log & membuka blokir siswa berdasarkan `userid`. |
+| `POST` | `/locker/exam/leave-event` | Mencatat perpindahan tab siswa. Membaca sesi dari cookie `MoodleSession`. |
+| `GET` | `/locker/api/check-blocked` | Mengecek status blokir user berdasarkan query parameter `username` atau `userid`. |
+| `GET` | `/locker/admin` | Tampilan web dashboard monitoring ujian untuk pengawas/admin. |
+| `GET` | `/locker/admin/api/records` | Mengambil daftar semua log pelanggaran siswa aktif dalam format JSON. |
+| `DELETE` | `/locker/admin/api/records?userid={id}` | Mereset catatan log & membuka blokir siswa berdasarkan `userid`. |
 
 ---
 
@@ -201,7 +201,7 @@ sudo nginx -s reload
 ```
 .
 ├── index.tsx         # Backend utama Elysia.js + Admin UI Dashboard
-├── moodle.conf       # Template konfigurasi server block Nginx
+├── nginx.conf        # Template konfigurasi server block Nginx
 ├── package.json      # Dependensi proyek
 ├── bun.lock          # Lockfile dependensi Bun
 ├── .env.example      # Template konfigurasi environment variables

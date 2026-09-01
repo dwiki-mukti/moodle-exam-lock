@@ -43,7 +43,7 @@ async function resolveSessionToUser(sessionId: string) {
   } catch { return null; }
 }
 
-const app = new Elysia();
+const app = new Elysia({ prefix: "/locker" });
 
 app.post("/exam/leave-event", async ({ cookie, body }) => {
 
@@ -521,14 +521,14 @@ const adminHtml = `<!DOCTYPE html>
     async function deleteRecord(userid) {
       if (!confirm('Reset log ini?')) return;
       try {
-        const response = await fetch('/admin/api/records?userid=' + userid, { method: 'DELETE' });
+        const response = await fetch('/locker/admin/api/records?userid=' + userid, { method: 'DELETE' });
         if (response.ok) { refreshData(); } else { alert('Gagal reset.'); }
       } catch (err) { console.error(err); alert('Error.'); }
     }
 
     async function refreshData() {
       try {
-        const response = await fetch('/admin/api/records');
+        const response = await fetch('/locker/admin/api/records');
         if (!response.ok) throw new Error('Failed to fetch');
         allRecords = await response.json();
         
