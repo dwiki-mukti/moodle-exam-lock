@@ -1,5 +1,6 @@
 import { Elysia } from "elysia";
 import knex from "knex";
+import crypto from "crypto";
 
 interface ExamStatus {
   count: number;
@@ -16,6 +17,29 @@ const examStore = new Map<number, ExamStatus>();
 const PORT = Number(process.env.APP_PORT || 3000);
 const MAX_VIOLATION_COUNT = Number(process.env.MAX_VIOLATION_COUNT || 3);
 const DB_CLIENT = process.env.DB_CLIENT || "pg";
+
+const ADMIN_USER = process.env.ADMIN_USER || "admin";
+const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || "admin26";
+const ADMIN_SECRET = process.env.ADMIN_SECRET || crypto.randomBytes(32).toString("hex");
+
+function generateAdminToken(): string {
+  const data = `admin:${Date.now()}`;
+  const hmac = crypto.createHmac("sha256", ADMIN_SECRET).update(data).digest("hex");
+  return `${Buffer.from(data).toString("base64url")}.${hmac}`;
+}
+
+function verifyAdminToken(token?: string): boolean {
+  if (!token || !token.includes(".")) return false;
+  try {
+    const [payloadB64, hmac] = token.split(".");
+    const data = Buffer.from(payloadB64, "base64url").toString("utf-8");
+    const expectedHmac = crypto.createHmac("sha256", ADMIN_SECRET).update(data).digest("hex");
+    if (crypto.timingSafeEqual(Buffer.from(hmac), Buffer.from(expectedHmac))) {
+      return true;
+    }
+  } catch {}
+  return false;
+}
 
 const db = knex({
   client: DB_CLIENT,
@@ -434,6 +458,27 @@ const adminHtml = `<!DOCTYPE html>
       }
     }
 
+    .btn-logout {
+      background: rgba(255, 255, 255, 0.05);
+      border: 1px solid var(--border-color);
+      color: var(--text-muted);
+      padding: 0.45rem 0.85rem;
+      border-radius: 6px;
+      font-size: 0.85rem;
+      font-weight: 500;
+      text-decoration: none;
+      display: inline-flex;
+      align-items: center;
+      gap: 0.4rem;
+      transition: all 0.2s ease;
+    }
+
+    .btn-logout:hover {
+      background: rgba(239, 68, 68, 0.15);
+      border-color: var(--danger);
+      color: #fff;
+    }
+
     /* Desktop View Overrides */
     @media (min-width: 769px) {
       body {
@@ -468,6 +513,12 @@ const adminHtml = `<!DOCTYPE html>
       <div>
         <h1>Dashboard Ujian Moodle</h1>
         <p class="subtitle">Monitoring status kecurangan & log keluar ujian secara real-time</p>
+      </div>
+      <div>
+        <a href="/locker/admin/logout" class="btn-logout">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+          Keluar
+        </a>
       </div>
     </header>
 
@@ -635,7 +686,210 @@ const adminHtml = `<!DOCTYPE html>
 </body>
 </html>`;
 
-app.get("/admin", () => {
+const loginHtml = `<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Login Admin - Moodle Exam Lock</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+  <style>
+    :root {
+      --bg-dark: #090d16;
+      --border-color: rgba(255, 255, 255, 0.1);
+      --text-main: #f3f4f6;
+      --text-muted: #9ca3af;
+      --primary: #6366f1;
+      --primary-hover: #4f46e5;
+      --danger: #ef4444;
+    }
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+    body {
+      font-family: 'Outfit', sans-serif;
+      background-color: var(--bg-dark);
+      background-image: 
+        radial-gradient(at 20% 20%, rgba(99, 102, 241, 0.12) 0px, transparent 50%),
+        radial-gradient(at 80% 80%, rgba(239, 68, 68, 0.08) 0px, transparent 50%);
+      color: var(--text-main);
+      min-height: 100vh;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      padding: 1.5rem;
+    }
+    .login-card {
+      width: 100%;
+      max-width: 380px;
+      background: rgba(255, 255, 255, 0.03);
+      border: 1px solid var(--border-color);
+      backdrop-filter: blur(12px);
+      border-radius: 16px;
+      padding: 2.25rem 2rem;
+      box-shadow: 0 20px 40px rgba(0, 0, 0, 0.4);
+    }
+    .login-header {
+      text-align: center;
+      margin-bottom: 1.75rem;
+    }
+    .login-icon {
+      font-size: 2.25rem;
+      margin-bottom: 0.75rem;
+      display: inline-block;
+    }
+    .login-title {
+      font-size: 1.5rem;
+      font-weight: 700;
+      color: #fff;
+    }
+    .login-subtitle {
+      font-size: 0.85rem;
+      color: var(--text-muted);
+      margin-top: 0.25rem;
+    }
+    .form-group {
+      display: flex;
+      flex-direction: column;
+      gap: 0.4rem;
+      margin-bottom: 1.25rem;
+    }
+    .form-group label {
+      font-size: 0.8rem;
+      font-weight: 500;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--text-muted);
+    }
+    .form-group input {
+      background: rgba(255, 255, 255, 0.05);
+      border: 1px solid var(--border-color);
+      color: #fff;
+      padding: 0.75rem 1rem;
+      border-radius: 8px;
+      font-size: 0.95rem;
+      font-family: inherit;
+      outline: none;
+      transition: all 0.2s ease;
+    }
+    .form-group input:focus {
+      border-color: var(--primary);
+      box-shadow: 0 0 0 2px rgba(99, 102, 241, 0.25);
+    }
+    .btn-submit {
+      width: 100%;
+      background: var(--primary);
+      color: #fff;
+      border: none;
+      padding: 0.8rem;
+      border-radius: 8px;
+      font-size: 0.95rem;
+      font-weight: 600;
+      font-family: inherit;
+      cursor: pointer;
+      margin-top: 0.5rem;
+      transition: all 0.2s ease;
+    }
+    .btn-submit:hover {
+      background: var(--primary-hover);
+      transform: translateY(-1px);
+    }
+    .btn-submit:active {
+      transform: translateY(0);
+    }
+    .alert-error {
+      background: rgba(239, 68, 68, 0.15);
+      border: 1px solid var(--danger);
+      color: #fca5a5;
+      padding: 0.65rem 0.9rem;
+      border-radius: 8px;
+      font-size: 0.85rem;
+      margin-bottom: 1.25rem;
+      display: none;
+      align-items: center;
+      gap: 0.5rem;
+    }
+  </style>
+</head>
+<body>
+  <div class="login-card">
+    <div class="login-header">
+      <div class="login-icon">🔒</div>
+      <h1 class="login-title">Admin Login</h1>
+      <p class="login-subtitle">Moodle Exam Lock Dashboard</p>
+    </div>
+
+    <div id="error-alert" class="alert-error">
+      <span>⚠️</span> <span id="error-message">Username atau password salah.</span>
+    </div>
+
+    <form id="login-form" onsubmit="handleLogin(event)">
+      <div class="form-group">
+        <label for="username">Username</label>
+        <input type="text" id="username" name="username" required autocomplete="username" autofocus placeholder="admin">
+      </div>
+      <div class="form-group">
+        <label for="password">Password</label>
+        <input type="password" id="password" name="password" required autocomplete="current-password" placeholder="••••••••">
+      </div>
+      <button type="submit" class="btn-submit" id="btn-submit">Masuk</button>
+    </form>
+  </div>
+
+  <script>
+    async function handleLogin(e) {
+      e.preventDefault();
+      const btn = document.getElementById('btn-submit');
+      const errBox = document.getElementById('error-alert');
+      const errMsg = document.getElementById('error-message');
+      
+      const username = document.getElementById('username').value.trim();
+      const password = document.getElementById('password').value;
+
+      btn.disabled = true;
+      btn.innerText = 'Memproses...';
+      errBox.style.display = 'none';
+
+      try {
+        const res = await fetch('/locker/admin/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username, password })
+        });
+
+        const data = await res.json();
+        if (res.ok && data.success) {
+          window.location.href = '/locker/admin';
+        } else {
+          errMsg.innerText = data.message || 'Username atau password salah';
+          errBox.style.display = 'flex';
+          btn.disabled = false;
+          btn.innerText = 'Masuk';
+        }
+      } catch (err) {
+        errMsg.innerText = 'Terjadi kesalahan koneksi.';
+        errBox.style.display = 'flex';
+        btn.disabled = false;
+        btn.innerText = 'Masuk';
+      }
+    }
+  </script>
+</body>
+</html>`;
+
+app.get("/admin", ({ cookie }) => {
+  const token = cookie.admin_session?.value as string;
+  if (!verifyAdminToken(token)) {
+    return new Response(loginHtml, {
+      headers: {
+        "Content-Type": "text/html; charset=utf-8"
+      }
+    });
+  }
   return new Response(adminHtml, {
     headers: {
       "Content-Type": "text/html; charset=utf-8"
@@ -643,7 +897,41 @@ app.get("/admin", () => {
   });
 });
 
-app.get("/admin/api/records", () => {
+app.post("/admin/login", async ({ body, cookie }) => {
+  const { username = "", password = "" } = (body || {}) as any;
+  if (username === ADMIN_USER && password === ADMIN_PASSWORD) {
+    const token = generateAdminToken();
+    cookie.admin_session.set({
+      value: token,
+      httpOnly: true,
+      path: "/",
+      maxAge: 86400 * 7 // 7 days
+    });
+    return { success: true };
+  }
+  return new Response(JSON.stringify({ success: false, message: "Username atau password salah" }), {
+    status: 401,
+    headers: { "Content-Type": "application/json" }
+  });
+});
+
+app.get("/admin/logout", ({ cookie }) => {
+  cookie.admin_session.remove();
+  return new Response(null, {
+    status: 302,
+    headers: { Location: "/locker/admin" }
+  });
+});
+
+app.get("/admin/api/records", ({ cookie }) => {
+  const token = cookie.admin_session?.value as string;
+  if (!verifyAdminToken(token)) {
+    return new Response(JSON.stringify({ error: "Unauthorized" }), {
+      status: 401,
+      headers: { "Content-Type": "application/json" }
+    });
+  }
+
   const records = [];
   for (const [userid, val] of examStore.entries()) {
     records.push({
@@ -661,7 +949,15 @@ app.get("/admin/api/records", () => {
   return records;
 });
 
-app.delete("/admin/api/records", ({ query }) => {
+app.delete("/admin/api/records", ({ query, cookie }) => {
+  const token = cookie.admin_session?.value as string;
+  if (!verifyAdminToken(token)) {
+    return new Response(JSON.stringify({ error: "Unauthorized" }), {
+      status: 401,
+      headers: { "Content-Type": "application/json" }
+    });
+  }
+
   const userid = Number(query.userid) || 0;
   if (userid > 0 && examStore.has(userid)) {
     examStore.delete(userid);
