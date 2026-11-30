@@ -1,7 +1,8 @@
 import { Elysia } from "elysia";
 import knex from "knex";
 import crypto from "crypto";
-import adminsJson from "./admins.json";
+import fs from "fs";
+import path from "path";
 
 interface ExamStatus {
   count: number;
@@ -39,12 +40,45 @@ const DB_CLIENT = process.env.DB_CLIENT || "pg";
 const ADMIN_SECRET = process.env.ADMIN_SECRET || crypto.randomBytes(32).toString("hex");
 const ADMIN_SESSION_MAX_AGE_MS = 86400 * 7 * 1000; // 7 days
 
-const ADMIN_ACCOUNTS: AdminAccount[] = (adminsJson as AdminAccount[]).map((item) => ({
-  username: item.username.trim(),
-  password: item.password,
-  name: item.name?.trim() || item.username.trim(),
-  class: item.class.trim()
-}));
+function getAdminsFilePath(): string {
+  if (process.env.ADMINS_FILE_PATH && fs.existsSync(process.env.ADMINS_FILE_PATH)) {
+    return path.resolve(process.env.ADMINS_FILE_PATH);
+  }
+  const appDirFile = path.resolve((import.meta as any).dir || process.cwd(), "admins.json");
+  if (fs.existsSync(appDirFile)) {
+    return appDirFile;
+  }
+  const cwdFile = path.resolve(process.cwd(), "admins.json");
+  if (fs.existsSync(cwdFile)) {
+    return cwdFile;
+  }
+  const exampleFile = path.resolve((import.meta as any).dir || process.cwd(), "admins.example.json");
+  if (fs.existsSync(exampleFile)) {
+    return exampleFile;
+  }
+  return appDirFile;
+}
+
+function getAdminAccounts(): AdminAccount[] {
+  try {
+    const filePath = getAdminsFilePath();
+    if (!fs.existsSync(filePath)) {
+      return [];
+    }
+    const raw = fs.readFileSync(filePath, "utf-8");
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.map((item: any) => ({
+      username: String(item.username || "").trim(),
+      password: String(item.password || ""),
+      name: item.name ? String(item.name).trim() : String(item.username || "").trim(),
+      class: String(item.class || "").trim()
+    }));
+  } catch (error) {
+    console.error("[Admins] Gagal membaca file akun admin:", error);
+    return [];
+  }
+}
 
 function normalizeClass(value?: string): string {
   return (value || "").trim().replace(/\s+/g, " ").toUpperCase();
@@ -100,7 +134,7 @@ function verifyAdminToken(token?: string): AdminSession | null {
     if (!session?.username || typeof session.iat !== "number") return null;
     if (Date.now() - session.iat > ADMIN_SESSION_MAX_AGE_MS) return null;
 
-    const matched = ADMIN_ACCOUNTS.find((acc) => acc.username === session.username);
+    const matched = getAdminAccounts().find((acc) => acc.username === session.username);
     if (!matched) return null;
 
     const isSuper = isSuperAdminClass(matched.class);
@@ -1200,7 +1234,7 @@ app.post("/admin/login", async ({ body, cookie }) => {
   const trimmedUsername = String(username).trim();
   const rawPassword = String(password);
 
-  const matchedAdmin = ADMIN_ACCOUNTS.find(
+  const matchedAdmin = getAdminAccounts().find(
     (acc) => acc.username === trimmedUsername && acc.password === rawPassword
   );
 
