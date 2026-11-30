@@ -1,6 +1,7 @@
 import { Elysia } from "elysia";
 import knex from "knex";
 import crypto from "crypto";
+import adminsJson from "./admins.json";
 
 interface ExamStatus {
   count: number;
@@ -10,6 +11,23 @@ interface ExamStatus {
   username: string;
   name: string;
   class: string;
+  source: "web" | "mobile";
+  last_reason?: string;
+}
+
+interface AdminAccount {
+  username: string;
+  password: string;
+  name?: string;
+  class: string;
+}
+
+interface AdminSession {
+  username: string;
+  name: string;
+  class: string;
+  isSuperAdmin: boolean;
+  iat: number;
 }
 
 const examStore = new Map<number, ExamStatus>();
@@ -18,41 +36,101 @@ const PORT = Number(process.env.APP_PORT || 3000);
 const MAX_VIOLATION_COUNT = Number(process.env.MAX_VIOLATION_COUNT || 3);
 const DB_CLIENT = process.env.DB_CLIENT || "pg";
 
-const ADMIN_USER = process.env.ADMIN_USER || "admin";
-const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || "admin26";
 const ADMIN_SECRET = process.env.ADMIN_SECRET || crypto.randomBytes(32).toString("hex");
+const ADMIN_SESSION_MAX_AGE_MS = 86400 * 7 * 1000; // 7 days
 
-function generateAdminToken(): string {
-  const data = `admin:${Date.now()}`;
+const ADMIN_ACCOUNTS: AdminAccount[] = (adminsJson as AdminAccount[]).map((item) => ({
+  username: item.username.trim(),
+  password: item.password,
+  name: item.name?.trim() || item.username.trim(),
+  class: item.class.trim()
+}));
+
+function normalizeClass(value?: string): string {
+  return (value || "").trim().replace(/\s+/g, " ").toUpperCase();
+}
+
+function extractClassFromUsername(username?: string): string {
+  const clean = (username || "").trim();
+  if (!clean.includes("_")) return "";
+  const parts = clean.split("_").map((p) => p.trim()).filter(Boolean);
+  if (parts.length < 2) return "";
+  return parts.slice(0, 2).join(" ").toUpperCase();
+}
+
+function isSuperAdminClass(classValue?: string): boolean {
+  const normalized = normalizeClass(classValue);
+  return normalized === "*" || normalized === "ALL";
+}
+
+function canAdminAccessClass(admin: AdminSession, studentClass?: string): boolean {
+  if (admin.isSuperAdmin) return true;
+  const adminClass = normalizeClass(admin.class);
+  if (!adminClass) return false;
+  return normalizeClass(studentClass) === adminClass;
+}
+
+function generateAdminToken(admin: AdminAccount): string {
+  const session: AdminSession = {
+    username: admin.username,
+    name: admin.name || admin.username,
+    class: isSuperAdminClass(admin.class) ? "*" : admin.class.trim(),
+    isSuperAdmin: isSuperAdminClass(admin.class),
+    iat: Date.now()
+  };
+  const data = JSON.stringify(session);
   const hmac = crypto.createHmac("sha256", ADMIN_SECRET).update(data).digest("hex");
   return `${Buffer.from(data).toString("base64url")}.${hmac}`;
 }
 
-function verifyAdminToken(token?: string): boolean {
-  if (!token || !token.includes(".")) return false;
+function verifyAdminToken(token?: string): AdminSession | null {
+  if (!token || !token.includes(".")) return null;
   try {
     const [payloadB64, hmac] = token.split(".");
+    if (!payloadB64 || !hmac) return null;
     const data = Buffer.from(payloadB64, "base64url").toString("utf-8");
     const expectedHmac = crypto.createHmac("sha256", ADMIN_SECRET).update(data).digest("hex");
-    if (crypto.timingSafeEqual(Buffer.from(hmac), Buffer.from(expectedHmac))) {
-      return true;
+    const hmacBuf = Buffer.from(hmac);
+    const expectedBuf = Buffer.from(expectedHmac);
+    if (hmacBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(hmacBuf, expectedBuf)) {
+      return null;
     }
-  } catch {}
-  return false;
+
+    const session = JSON.parse(data) as AdminSession;
+    if (!session?.username || typeof session.iat !== "number") return null;
+    if (Date.now() - session.iat > ADMIN_SESSION_MAX_AGE_MS) return null;
+
+    const matched = ADMIN_ACCOUNTS.find((acc) => acc.username === session.username);
+    if (!matched) return null;
+
+    const isSuper = isSuperAdminClass(matched.class);
+    return {
+      username: matched.username,
+      name: matched.name || matched.username,
+      class: isSuper ? "*" : matched.class.trim(),
+      isSuperAdmin: isSuper,
+      iat: session.iat
+    };
+  } catch {
+    return null;
+  }
 }
+
+const dbConnection = process.env.DATABASE_URL ?? {
+  host: process.env.DB_HOST || "127.0.0.1",
+  port: Number(process.env.DB_PORT || 3306),
+  database: process.env.DB_NAME || "db_name",
+  user: process.env.DB_USER || "root",
+  password: process.env.DB_PASSWORD || "",
+  ...(DB_CLIENT === "pg" ? { connectionTimeoutMillis: 2000 } : { connectTimeout: 2000 })
+};
 
 const db = knex({
   client: DB_CLIENT,
-  connection: process.env.DATABASE_URL ?? {
-    host: process.env.DB_HOST || "127.0.0.1",
-    port: Number(process.env.DB_PORT || 3306),
-    database: process.env.DB_NAME || "db_name",
-    user: process.env.DB_USER || "root",
-    password: process.env.DB_PASSWORD || "",
-  },
-  pool: { min: 2, max: 10 }
+  connection: dbConnection,
+  pool: { min: 0, max: 10 },
+  acquireConnectionTimeout: 3000
 });
-
 
 async function resolveSessionToUser(sessionId: string) {
   try {
@@ -64,44 +142,161 @@ async function resolveSessionToUser(sessionId: string) {
       .first();
 
     return user || null;
-  } catch { return null; }
+  } catch {
+    return null;
+  }
 }
 
-const app = new Elysia({ prefix: "/locker" });
+async function resolveWsTokenToUser(wsToken: string) {
+  try {
+    const now = Math.floor(Date.now() / 1000);
+    const user = await db("mdl_external_tokens as t")
+      .join("mdl_user as u", "t.userid", "u.id")
+      .where("t.token", wsToken)
+      .andWhere("t.userid", ">", 0)
+      .andWhere(function () {
+        this.where("t.validuntil", 0).orWhereNull("t.validuntil").orWhere("t.validuntil", ">", now);
+      })
+      .select("u.id", "u.username", "u.firstname", "u.lastname")
+      .first();
 
-app.post("/exam/leave-event", async ({ cookie, body }) => {
+    return user || null;
+  } catch {
+    return null;
+  }
+}
 
-  const token = cookie.MoodleSession?.value as string;
+function getCorsHeaders(request: Request): Record<string, string> {
+  const origin = request.headers.get("origin");
+  return {
+    "Access-Control-Allow-Origin": origin || "*",
+    "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Moodle-Token",
+    "Access-Control-Allow-Credentials": "true",
+    "Vary": "Origin"
+  };
+}
 
-  if (!token) {
-    return new Response("Unauthorized", {
-      status: 401
+function extractWsToken(request: Request, body: any): string {
+  const authHeader = request.headers.get("authorization") || "";
+  if (authHeader.toLowerCase().startsWith("bearer ")) {
+    const bearer = authHeader.slice(7).trim();
+    if (bearer) return bearer;
+  }
+
+  const headerToken = (request.headers.get("x-moodle-token") || "").trim();
+  if (headerToken) return headerToken;
+
+  const bodyToken = typeof body?.token === "string" ? body.token.trim() : "";
+  return bodyToken;
+}
+
+const app = new Elysia({ prefix: "/locker" })
+  .onRequest(({ request, set }) => {
+    const cors = getCorsHeaders(request);
+    for (const [k, v] of Object.entries(cors)) {
+      set.headers[k] = v;
+    }
+
+    if (request.method === "OPTIONS") {
+      return new Response(null, { status: 204, headers: cors });
+    }
+  })
+  .onAfterHandle(({ request, set, response }) => {
+    const cors = getCorsHeaders(request);
+    if (response instanceof Response) {
+      for (const [k, v] of Object.entries(cors)) {
+        if (!response.headers.has(k)) {
+          response.headers.set(k, v);
+        }
+      }
+      return response;
+    }
+    for (const [k, v] of Object.entries(cors)) {
+      set.headers[k] = v;
+    }
+  });
+
+app.post("/exam/leave-event", async ({ cookie, body, request }) => {
+  const sessionToken = (cookie.MoodleSession?.value as string) || "";
+  const wsToken = extractWsToken(request, body);
+
+  if (!sessionToken && !wsToken) {
+    return new Response(JSON.stringify({ error: "Unauthorized" }), {
+      status: 401,
+      headers: { "Content-Type": "application/json" }
     });
   }
 
-  const { name = "", class: className = "", username = "", userid: rawUserid = 0, check_only = false } = (body || {}) as any;
+  const {
+    name = "",
+    class: className = "",
+    username = "",
+    userid: rawUserid = 0,
+    check_only = false,
+    reason = ""
+  } = (body || {}) as any;
 
-  const user = await resolveSessionToUser(token);
+  const source: "web" | "mobile" = wsToken && !sessionToken ? "mobile" : "web";
+  const user = sessionToken
+    ? await resolveSessionToUser(sessionToken)
+    : await resolveWsTokenToUser(wsToken);
+
   const userid = Number(user?.id || rawUserid) || 0;
-  const resolvedUsername = user?.username || username || token;
-  const resolvedName = (user?.firstname && user?.lastname) ? `${user.firstname} ${user.lastname}` : name;
+  const resolvedUsername = user?.username || username || sessionToken || wsToken;
+  const resolvedName =
+    user?.firstname || user?.lastname
+      ? `${user.firstname || ""} ${user.lastname || ""}`.trim()
+      : name;
+  const derivedClass = extractClassFromUsername(resolvedUsername);
 
   if (check_only) {
     if (userid > 0 && examStore.has(userid)) {
       const examData = examStore.get(userid)!;
       if (examData.status === "blocked") {
-        return { count: examData.count, remaining: 0, blocked: true };
+        return {
+          count: examData.count,
+          remaining: 0,
+          blocked: true,
+          max_violation: MAX_VIOLATION_COUNT
+        };
       }
+      return {
+        count: examData.count,
+        remaining: Math.max(0, MAX_VIOLATION_COUNT - examData.count),
+        blocked: false,
+        max_violation: MAX_VIOLATION_COUNT
+      };
     }
-    return { count: 0, remaining: MAX_VIOLATION_COUNT, blocked: false };
+    return {
+      count: 0,
+      remaining: MAX_VIOLATION_COUNT,
+      blocked: false,
+      max_violation: MAX_VIOLATION_COUNT
+    };
   }
 
   if (userid <= 0) {
-    return { count: 0, remaining: MAX_VIOLATION_COUNT, blocked: false };
+    return {
+      count: 0,
+      remaining: MAX_VIOLATION_COUNT,
+      blocked: false,
+      max_violation: MAX_VIOLATION_COUNT
+    };
   }
 
-  const examData = examStore.get(userid) || { count: 0, updated_at: "", status: "active", userid: 0, username: "", name: "", class: "" };
+  const examData = examStore.get(userid) || {
+    count: 0,
+    updated_at: "",
+    status: "active" as const,
+    userid: 0,
+    username: "",
+    name: "",
+    class: "",
+    source
+  };
   const count = examData.count + 1;
+  const resolvedClass = derivedClass || (className || "").trim() || examData.class || "";
 
   examStore.set(userid, {
     count,
@@ -109,16 +304,18 @@ app.post("/exam/leave-event", async ({ cookie, body }) => {
     status: count >= MAX_VIOLATION_COUNT ? "blocked" : "active",
     userid,
     username: resolvedUsername,
-    name: resolvedName,
-    class: className || examData.class || ""
+    name: resolvedName || examData.name || "",
+    class: resolvedClass,
+    source,
+    last_reason: typeof reason === "string" && reason ? reason : examData.last_reason
   });
 
   return {
     count,
     remaining: Math.max(0, MAX_VIOLATION_COUNT - count),
-    blocked: count >= MAX_VIOLATION_COUNT
+    blocked: count >= MAX_VIOLATION_COUNT,
+    max_violation: MAX_VIOLATION_COUNT
   };
-
 });
 
 // Check blocked — accept username OR userid
@@ -130,25 +327,26 @@ app.get("/api/check-blocked", async ({ query }) => {
     const userid = Number(rawUserid);
     if (userid > 0 && examStore.has(userid)) {
       const val = examStore.get(userid)!;
-      if (val.status === "blocked") return { blocked: true, count: val.count };
+      if (val.status === "blocked") {
+        return { blocked: true, count: val.count, max_violation: MAX_VIOLATION_COUNT };
+      }
     }
-    return { blocked: false };
+    return { blocked: false, max_violation: MAX_VIOLATION_COUNT };
   }
 
   if (username) {
-    const check = username.toLowerCase();
-    for (const [key, val] of examStore.entries()) {
+    const check = username.trim().toLowerCase();
+    for (const [, val] of examStore.entries()) {
       if (val.status !== "blocked") continue;
       const stored = (val.username || "").toLowerCase();
       const storedName = (val.name || "").toLowerCase();
-      if (stored === check || storedName === check ||
-        stored.includes(check) || check.includes(stored)) {
-        return { blocked: true, count: val.count };
+      if (stored === check || storedName === check) {
+        return { blocked: true, count: val.count, max_violation: MAX_VIOLATION_COUNT };
       }
     }
     try {
       const user = await db("mdl_user")
-        .whereRaw("LOWER(username) = ?", [username.toLowerCase()])
+        .whereRaw("LOWER(username) = ?", [check])
         .select("id")
         .first();
 
@@ -156,13 +354,15 @@ app.get("/api/check-blocked", async ({ query }) => {
         const userid = user.id;
         if (examStore.has(userid)) {
           const val = examStore.get(userid)!;
-          if (val.status === "blocked") return { blocked: true, count: val.count };
+          if (val.status === "blocked") {
+            return { blocked: true, count: val.count, max_violation: MAX_VIOLATION_COUNT };
+          }
         }
       }
     } catch { }
   }
 
-  return { blocked: false };
+  return { blocked: false, max_violation: MAX_VIOLATION_COUNT };
 });
 
 const adminHtml = `<!DOCTYPE html>
@@ -479,6 +679,41 @@ const adminHtml = `<!DOCTYPE html>
       color: #fff;
     }
 
+    .header-actions {
+      display: flex;
+      align-items: center;
+      gap: 0.75rem;
+      flex-wrap: wrap;
+    }
+
+    .admin-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.4rem;
+      padding: 0.4rem 0.75rem;
+      border-radius: 6px;
+      font-size: 0.82rem;
+      font-weight: 500;
+      background: rgba(99, 102, 241, 0.15);
+      border: 1px solid rgba(99, 102, 241, 0.35);
+      color: #c7d2fe;
+    }
+
+    .source-badge {
+      font-size: 0.72rem;
+      font-weight: 600;
+      text-transform: uppercase;
+      padding: 0.15rem 0.45rem;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.08);
+      color: var(--text-muted);
+    }
+
+    .source-badge.source-mobile {
+      background: rgba(16, 185, 129, 0.15);
+      color: #6ee7b7;
+    }
+
     /* Desktop View Overrides */
     @media (min-width: 769px) {
       body {
@@ -512,9 +747,10 @@ const adminHtml = `<!DOCTYPE html>
     <header>
       <div>
         <h1>Dashboard Ujian Moodle</h1>
-        <p class="subtitle">Monitoring status kecurangan & log keluar ujian secara real-time</p>
+        <p class="subtitle" id="dashboard-subtitle">Monitoring status kecurangan & log keluar ujian secara real-time</p>
       </div>
-      <div>
+      <div class="header-actions">
+        <span class="admin-badge" id="admin-badge">Memuat akun...</span>
         <a href="/locker/admin/logout" class="btn-logout">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
           Keluar
@@ -524,7 +760,7 @@ const adminHtml = `<!DOCTYPE html>
 
     <!-- Filters Section -->
     <div class="filters-container">
-      <div class="filter-group">
+      <div class="filter-group" id="filter-class-group">
         <label for="filter-class">Filter Kelas</label>
         <select id="filter-class" onchange="applyFilters()">
           <option value="">Semua Kelas</option>
@@ -550,6 +786,16 @@ const adminHtml = `<!DOCTYPE html>
 
   <script>
     let allRecords = [];
+    let currentAdmin = { username: '', name: '', class: '', isSuperAdmin: false, maxViolationCount: 3 };
+
+    function escapeHtml(value) {
+      return String(value ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
 
     function showToast(message, type = 'success') {
       const container = document.getElementById('toast-container');
@@ -557,7 +803,7 @@ const adminHtml = `<!DOCTYPE html>
       toast.className = 'toast toast-' + type;
       
       const icon = type === 'success' ? '✓' : '✗';
-      toast.innerHTML = '<span>' + icon + '</span> <span>' + message + '</span>';
+      toast.innerHTML = '<span>' + icon + '</span> <span>' + escapeHtml(message) + '</span>';
       
       container.appendChild(toast);
 
@@ -569,21 +815,68 @@ const adminHtml = `<!DOCTYPE html>
       }, 3000);
     }
 
+    async function loadAdminProfile() {
+      try {
+        const res = await fetch('/locker/admin/api/me');
+        if (res.status === 401) {
+          window.location.href = '/locker/admin';
+          return;
+        }
+        if (!res.ok) return;
+        currentAdmin = await res.json();
+
+        const badge = document.getElementById('admin-badge');
+        const subtitle = document.getElementById('dashboard-subtitle');
+        const classFilterGroup = document.getElementById('filter-class-group');
+
+        if (currentAdmin.isSuperAdmin) {
+          badge.innerText = (currentAdmin.name || currentAdmin.username) + ' · Semua Kelas';
+          subtitle.innerText = 'Monitoring pelanggaran ujian seluruh kelas secara real-time';
+          classFilterGroup.style.display = 'flex';
+        } else {
+          badge.innerText = (currentAdmin.name || currentAdmin.username) + ' · Kelas ' + currentAdmin.class;
+          subtitle.innerText = 'Monitoring pelanggaran ujian khusus kelas ' + currentAdmin.class + ' secara real-time';
+          classFilterGroup.style.display = 'none';
+        }
+      } catch (err) {
+        console.error(err);
+      }
+    }
+
     async function deleteRecord(userid) {
       if (!confirm('Reset log ini?')) return;
       try {
-        const response = await fetch('/locker/admin/api/records?userid=' + userid, { method: 'DELETE' });
-        if (response.ok) { refreshData(); } else { alert('Gagal reset.'); }
-      } catch (err) { console.error(err); alert('Error.'); }
+        const response = await fetch('/locker/admin/api/records?userid=' + encodeURIComponent(userid), { method: 'DELETE' });
+        if (response.status === 401) {
+          window.location.href = '/locker/admin';
+          return;
+        }
+        if (response.ok) {
+          showToast('Log pelanggaran berhasil direset.');
+          refreshData();
+        } else {
+          const errData = await response.json().catch(() => ({}));
+          showToast(errData.error || 'Gagal reset log.', 'error');
+        }
+      } catch (err) {
+        console.error(err);
+        showToast('Terjadi kesalahan koneksi.', 'error');
+      }
     }
 
     async function refreshData() {
       try {
         const response = await fetch('/locker/admin/api/records');
+        if (response.status === 401) {
+          window.location.href = '/locker/admin';
+          return;
+        }
         if (!response.ok) throw new Error('Failed to fetch');
         allRecords = await response.json();
         
-        updateClassFilterOptions();
+        if (currentAdmin.isSuperAdmin) {
+          updateClassFilterOptions();
+        }
         applyFilters();
       } catch (err) {
         console.error(err);
@@ -613,7 +906,7 @@ const adminHtml = `<!DOCTYPE html>
     }
 
     function applyFilters() {
-      const selectedClass = document.getElementById('filter-class').value;
+      const selectedClass = currentAdmin.isSuperAdmin ? document.getElementById('filter-class').value : '';
       const selectedStatus = document.getElementById('filter-status').value;
       
       const filtered = allRecords.filter(record => {
@@ -633,33 +926,38 @@ const adminHtml = `<!DOCTYPE html>
         grid.innerHTML = '<div class="empty-state-container">' +
           '<div class="empty-state">' +
             '<div class="empty-icon">📁</div>' +
-            '<div>Tidak ada sesi aktif saat ini</div>' +
+            '<div>Tidak ada pelanggaran aktif saat ini</div>' +
           '</div>' +
         '</div>';
       } else {
-        records.forEach((record, index) => {
+        const maxCount = currentAdmin.maxViolationCount || 3;
+        records.forEach((record) => {
           const card = document.createElement('div');
           card.className = 'record-card';
           
           let countClass = '';
-          if (record.count >= 3) countClass = 'count-danger';
+          if (record.count >= maxCount) countClass = 'count-danger';
           else if (record.count > 0) countClass = 'count-warning';
 
+          const sourceLabel = record.source === 'mobile' ? 'Mobile App' : 'Web';
+          const sourceClass = record.source === 'mobile' ? 'source-badge source-mobile' : 'source-badge';
+
           card.innerHTML = '<div class="card-header">' +
-              '<span class="student-name">' + (record.name || '-') + '</span>' +
+              '<span class="student-name">' + escapeHtml(record.name || '-') + '</span>' +
+              '<span class="' + sourceClass + '">' + sourceLabel + '</span>' +
             '</div>' +
             '<div class="card-body">' +
               '<div class="card-row">' +
                 '<span class="row-label">Kelas</span>' +
-                '<span class="student-class">' + (record.class || '-') + '</span>' +
+                '<span class="student-class">' + escapeHtml(record.class || '-') + '</span>' +
               '</div>' +
               '<div class="card-row">' +
                 '<span class="row-label">Username</span>' +
-                '<span class="student-username">' + (record.username || '-') + '</span>' +
+                '<span class="student-username">' + escapeHtml(record.username || '-') + '</span>' +
               '</div>' +
               '<div class="card-row">' +
-                '<span class="row-label">Keluar Tab</span>' +
-                '<span class="count-text ' + countClass + '">' + record.count + ' kali</span>' +
+                '<span class="row-label">Pelanggaran</span>' +
+                '<span class="count-text ' + countClass + '">' + escapeHtml(record.count) + ' / ' + escapeHtml(maxCount) + ' kali</span>' +
               '</div>' +
             '</div>' +
             '<div class="card-footer">' +
@@ -679,7 +977,7 @@ const adminHtml = `<!DOCTYPE html>
     }
 
     // Initial load
-    refreshData();
+    loadAdminProfile().then(() => refreshData());
     // Auto-refresh every 3 seconds
     setInterval(refreshData, 3000);
   </script>
@@ -899,15 +1197,30 @@ app.get("/admin", ({ cookie }) => {
 
 app.post("/admin/login", async ({ body, cookie }) => {
   const { username = "", password = "" } = (body || {}) as any;
-  if (username === ADMIN_USER && password === ADMIN_PASSWORD) {
-    const token = generateAdminToken();
+  const trimmedUsername = String(username).trim();
+  const rawPassword = String(password);
+
+  const matchedAdmin = ADMIN_ACCOUNTS.find(
+    (acc) => acc.username === trimmedUsername && acc.password === rawPassword
+  );
+
+  if (matchedAdmin) {
+    const token = generateAdminToken(matchedAdmin);
     cookie.admin_session.set({
       value: token,
       httpOnly: true,
       path: "/",
       maxAge: 86400 * 7 // 7 days
     });
-    return { success: true };
+    return {
+      success: true,
+      admin: {
+        username: matchedAdmin.username,
+        name: matchedAdmin.name || matchedAdmin.username,
+        class: isSuperAdminClass(matchedAdmin.class) ? "*" : matchedAdmin.class,
+        isSuperAdmin: isSuperAdminClass(matchedAdmin.class)
+      }
+    };
   }
   return new Response(JSON.stringify({ success: false, message: "Username atau password salah" }), {
     status: 401,
@@ -923,17 +1236,40 @@ app.get("/admin/logout", ({ cookie }) => {
   });
 });
 
-app.get("/admin/api/records", ({ cookie }) => {
+app.get("/admin/api/me", ({ cookie }) => {
   const token = cookie.admin_session?.value as string;
-  if (!verifyAdminToken(token)) {
+  const admin = verifyAdminToken(token);
+  if (!admin) {
     return new Response(JSON.stringify({ error: "Unauthorized" }), {
       status: 401,
       headers: { "Content-Type": "application/json" }
     });
   }
 
-  const records = [];
+  return {
+    username: admin.username,
+    name: admin.name,
+    class: admin.class,
+    isSuperAdmin: admin.isSuperAdmin,
+    maxViolationCount: MAX_VIOLATION_COUNT
+  };
+});
+
+app.get("/admin/api/records", ({ cookie }) => {
+  const token = cookie.admin_session?.value as string;
+  const admin = verifyAdminToken(token);
+  if (!admin) {
+    return new Response(JSON.stringify({ error: "Unauthorized" }), {
+      status: 401,
+      headers: { "Content-Type": "application/json" }
+    });
+  }
+
+  const records: Array<ExamStatus & { key: number; last_reason: string }> = [];
   for (const [userid, val] of examStore.entries()) {
+    if (!canAdminAccessClass(admin, val.class)) {
+      continue;
+    }
     records.push({
       key: userid,
       userid,
@@ -942,7 +1278,9 @@ app.get("/admin/api/records", ({ cookie }) => {
       status: val.status,
       name: val.name,
       class: val.class,
-      username: val.username
+      username: val.username,
+      source: val.source,
+      last_reason: val.last_reason || ""
     });
   }
   records.sort((a, b) => Number(b.updated_at) - Number(a.updated_at));
@@ -951,7 +1289,8 @@ app.get("/admin/api/records", ({ cookie }) => {
 
 app.delete("/admin/api/records", ({ query, cookie }) => {
   const token = cookie.admin_session?.value as string;
-  if (!verifyAdminToken(token)) {
+  const admin = verifyAdminToken(token);
+  if (!admin) {
     return new Response(JSON.stringify({ error: "Unauthorized" }), {
       status: 401,
       headers: { "Content-Type": "application/json" }
@@ -960,10 +1299,23 @@ app.delete("/admin/api/records", ({ query, cookie }) => {
 
   const userid = Number(query.userid) || 0;
   if (userid > 0 && examStore.has(userid)) {
+    const record = examStore.get(userid)!;
+    if (!canAdminAccessClass(admin, record.class)) {
+      return new Response(
+        JSON.stringify({ error: "Forbidden: Anda hanya dapat mereset siswa di kelas yang Anda kelola." }),
+        {
+          status: 403,
+          headers: { "Content-Type": "application/json" }
+        }
+      );
+    }
     examStore.delete(userid);
     return { success: true };
   }
-  return new Response("Not Found", { status: 404 });
+  return new Response(JSON.stringify({ error: "Not Found" }), {
+    status: 404,
+    headers: { "Content-Type": "application/json" }
+  });
 });
 
 // TODO: endpoint login. Check then forward to moodle

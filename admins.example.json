@@ -1,0 +1,20 @@
+[
+  {
+    "username": "superadmin",
+    "password": "superadmin26",
+    "name": "Super Admin",
+    "class": "*"
+  },
+  {
+    "username": "admin_xii_rpl1",
+    "password": "password123",
+    "name": "Pengawas XII RPL1",
+    "class": "XII RPL1"
+  },
+  {
+    "username": "admin_xii_rpl2",
+    "password": "password123",
+    "name": "Pengawas XII RPL2",
+    "class": "XII RPL2"
+  }
+]

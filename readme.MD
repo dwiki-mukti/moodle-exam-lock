@@ -188,11 +188,37 @@ sudo nginx -s reload
 
 | Method | Endpoint | Keterangan |
 |---|---|---|
-| `POST` | `/locker/exam/leave-event` | Mencatat perpindahan tab siswa. Membaca sesi dari cookie `MoodleSession`. |
+| `POST` | `/locker/exam/leave-event` | Mencatat pelanggaran siswa (web via cookie `MoodleSession` -> `mdl_sessions`, atau mobile app via `Authorization: Bearer <wstoken>` / `X-Moodle-Token` -> `mdl_external_tokens`). Kelas siswa otomatis diekstrak dari 2 segmen pertama username yang dipisah `_` (mis. `XII_RPL1_12345` -> `XII RPL1`). |
 | `GET` | `/locker/api/check-blocked` | Mengecek status blokir user berdasarkan query parameter `username` atau `userid`. |
 | `GET` | `/locker/admin` | Tampilan web dashboard monitoring ujian untuk pengawas/admin. |
-| `GET` | `/locker/admin/api/records` | Mengambil daftar semua log pelanggaran siswa aktif dalam format JSON. |
-| `DELETE` | `/locker/admin/api/records?userid={id}` | Mereset catatan log & membuka blokir siswa berdasarkan `userid`. |
+| `POST` | `/locker/admin/login` | Login admin menggunakan daftar akun di `admins.json` (mendukung banyak admin per kelas dan superadmin `class: "*"`). |
+| `GET` | `/locker/admin/api/me` | Mengambil profil & kelas yang dikelola admin yang sedang login. |
+| `GET` | `/locker/admin/api/records` | Mengambil daftar log pelanggaran siswa dalam format JSON (otomatis difilter sesuai kelas admin, kecuali superadmin `class: "*"`). |
+| `DELETE` | `/locker/admin/api/records?userid={id}` | Mereset catatan log & membuka blokir siswa berdasarkan `userid` (hanya diizinkan untuk siswa di kelas admin yang bersangkutan). |
+
+### 👥 Konfigurasi Multi-Admin (`admins.json`)
+
+Salin `admins.example.json` ke `admins.json` lalu sesuaikan akun admin/pengawas per kelas:
+
+```json
+[
+  {
+    "username": "superadmin",
+    "password": "superadmin26",
+    "name": "Super Admin",
+    "class": "*"
+  },
+  {
+    "username": "admin_xii_rpl1",
+    "password": "password123",
+    "name": "Pengawas XII RPL1",
+    "class": "XII RPL1"
+  }
+]
+```
+
+- Gunakan `"class": "*"` untuk **Super Admin** yang dapat melihat dan mereset semua kelas.
+- Gunakan nama kelas spesifik (misalnya `"XII RPL1"`, sesuai 2 segmen pertama username siswa `XII_RPL1_...` yang digabung spasi) agar admin hanya dapat melihat dan mereset pelanggaran siswa di kelas tersebut.
 
 ---
 
