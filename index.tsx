@@ -81,15 +81,15 @@ function getAdminAccounts(): AdminAccount[] {
 }
 
 function normalizeClass(value?: string): string {
-  return (value || "").trim().replace(/\s+/g, " ").toUpperCase();
+  return (value || "").trim().replace(/[_]+/g, " ").replace(/\s+/g, " ").toUpperCase();
 }
 
 function extractClassFromUsername(username?: string): string {
   const clean = (username || "").trim();
-  if (!clean.includes("_")) return "";
+  if (!clean || !clean.includes("_")) return "";
   const parts = clean.split("_").map((p) => p.trim()).filter(Boolean);
   if (parts.length < 2) return "";
-  return parts.slice(0, 2).join(" ").toUpperCase();
+  return `${parts[0]} ${parts[1]}`.toUpperCase();
 }
 
 function isSuperAdminClass(classValue?: string): boolean {
@@ -200,6 +200,19 @@ async function resolveWsTokenToUser(wsToken: string) {
   }
 }
 
+async function resolveUserById(userId: number) {
+  try {
+    const user = await db("mdl_user")
+      .where("id", userId)
+      .andWhere("deleted", 0)
+      .select("id", "username", "firstname", "lastname")
+      .first();
+    return user || null;
+  } catch {
+    return null;
+  }
+}
+
 function getCorsHeaders(request: Request): Record<string, string> {
   const origin = request.headers.get("origin");
   return {
@@ -272,9 +285,13 @@ app.post("/exam/leave-event", async ({ cookie, body, request }) => {
   } = (body || {}) as any;
 
   const source: "web" | "mobile" = wsToken && !sessionToken ? "mobile" : "web";
-  const user = sessionToken
+  let user = sessionToken
     ? await resolveSessionToUser(sessionToken)
     : await resolveWsTokenToUser(wsToken);
+
+  if (!user && Number(rawUserid) > 0) {
+    user = await resolveUserById(Number(rawUserid));
+  }
 
   const userid = Number(user?.id || rawUserid) || 0;
   const resolvedUsername = user?.username || username || sessionToken || wsToken;
@@ -282,7 +299,7 @@ app.post("/exam/leave-event", async ({ cookie, body, request }) => {
     user?.firstname || user?.lastname
       ? `${user.firstname || ""} ${user.lastname || ""}`.trim()
       : name;
-  const derivedClass = extractClassFromUsername(resolvedUsername);
+  const derivedClass = extractClassFromUsername(resolvedUsername) || extractClassFromUsername(resolvedName);
 
   if (check_only) {
     if (userid > 0 && examStore.has(userid)) {
@@ -330,7 +347,7 @@ app.post("/exam/leave-event", async ({ cookie, body, request }) => {
     source
   };
   const count = examData.count + 1;
-  const resolvedClass = derivedClass || (className || "").trim() || examData.class || "";
+  const resolvedClass = derivedClass || normalizeClass(className) || examData.class || "";
 
   examStore.set(userid, {
     count,
